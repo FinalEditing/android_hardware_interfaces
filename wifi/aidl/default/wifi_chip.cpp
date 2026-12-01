@@ -851,41 +851,38 @@ std::pair<std::shared_ptr<IWifiApIface>, ndk::ScopedAStatus> WifiChip::createBri
     if (usesMlo) {
         // MLO SoftAp is using single interface with two links. So only need to create 1 interface.
         br_ifname = allocateApIfaceName();
-    } else {
-        br_ifname = kApBridgeIfacePrefix + ap_instances[0];
-        for (int i = 0; i < 2; i++) {
-            ndk::ScopedAStatus status = createVirtualApInterface(ap_instances[i]);
-            if (!status.isOk()) {
-                if (i != 0) {  // The failure happened when creating second virtual
-                               // iface.
-                    legacy_hal_.lock()->deleteVirtualInterface(
-                            ap_instances.front());  // Remove the first virtual iface.
-                }
-                return {nullptr, std::move(status)};
-            }
-        }
-    }
-    br_ifaces_ap_instances_[br_ifname] = ap_instances;
-    if (usesMlo) {
         ndk::ScopedAStatus status = createVirtualApInterface(br_ifname);
         if (!status.isOk()) {
             return {nullptr, std::move(status)};
         }
     } else {
+        br_ifname = kApBridgeIfacePrefix + ap_instances[0];
+        std::vector<std::string> created_instances;
+        std::vector<std::string> bridged_instances;
+        for (const auto& instance : ap_instances) {
+            ndk::ScopedAStatus status = createVirtualApInterface(instance);
+            if (!status.isOk()) {
+                deleteBridgedApInstances(br_ifname, created_instances, bridged_instances, false);
+                return {nullptr, std::move(status)};
+            }
+            created_instances.push_back(instance);
+        }
         if (!iface_util_->createBridge(br_ifname)) {
             LOG(ERROR) << "Failed createBridge - br_name=" << br_ifname.c_str();
-            deleteApIface(br_ifname);
+            deleteBridgedApInstances(br_ifname, created_instances, bridged_instances, false);
             return {nullptr, createWifiStatus(WifiStatusCode::ERROR_NOT_AVAILABLE)};
         }
         for (auto const& instance : ap_instances) {
             // Bind ap instance interface to AP bridge
             if (!iface_util_->addIfaceToBridge(br_ifname, instance)) {
                 LOG(ERROR) << "Failed add if to Bridge - if_name=" << instance.c_str();
-                deleteApIface(br_ifname);
+                deleteBridgedApInstances(br_ifname, created_instances, bridged_instances, true);
                 return {nullptr, createWifiStatus(WifiStatusCode::ERROR_NOT_AVAILABLE)};
             }
+            bridged_instances.push_back(instance);
         }
     }
+    br_ifaces_ap_instances_[br_ifname] = ap_instances;
     std::shared_ptr<WifiApIface> iface = newWifiApIface(br_ifname, usesMlo);
     return {iface, ndk::ScopedAStatus::ok()};
 }
@@ -1925,15 +1922,30 @@ std::string WifiChip::getWlanIfaceNameWithType(IfaceType type, unsigned idx) {
     return getWlanIfaceName(idx);
 }
 
+void WifiChip::deleteBridgedApInstances(const std::string& br_name,
+                                        const std::vector<std::string>& virtual_instances,
+                                        const std::vector<std::string>& bridged_instances,
+                                        bool delete_bridge) {
+    for (auto const& instance : bridged_instances) {
+        iface_util_->removeIfaceFromBridge(br_name, instance);
+    }
+    for (auto const& instance : virtual_instances) {
+        legacy_hal_.lock()->deleteVirtualInterface(instance);
+    }
+    if (delete_bridge) {
+        iface_util_->deleteBridge(br_name);
+    }
+}
+
 void WifiChip::invalidateAndClearBridgedApAll() {
     for (auto const& it : br_ifaces_ap_instances_) {
         const auto iface = findUsingName(ap_ifaces_, it.first);
+        if (!iface.get()) {
+            LOG(ERROR) << "Missing WifiApIface for bridged entry: " << it.first;
+            continue;
+        }
         if (!iface->usesMlo()) {
-            for (auto const& iface : it.second) {
-                iface_util_->removeIfaceFromBridge(it.first, iface);
-                legacy_hal_.lock()->deleteVirtualInterface(iface);
-            }
-            iface_util_->deleteBridge(it.first);
+            deleteBridgedApInstances(it.first, it.second, it.second, true);
         }
     }
     br_ifaces_ap_instances_.clear();
@@ -1942,23 +1954,18 @@ void WifiChip::invalidateAndClearBridgedApAll() {
 void WifiChip::deleteApIface(const std::string& if_name) {
     if (if_name.empty()) return;
     // delete bridged interfaces if any
-    for (auto const& it : br_ifaces_ap_instances_) {
-        if (it.first == if_name) {
-            const auto iface = findUsingName(ap_ifaces_, if_name);
-            if (iface.get()) {
-                if (iface->usesMlo()) {
-                    legacy_hal_.lock()->deleteVirtualInterface(if_name);
-                } else {
-                    for (auto const& instance : it.second) {
-                        iface_util_->removeIfaceFromBridge(if_name, instance);
-                        legacy_hal_.lock()->deleteVirtualInterface(instance);
-                    }
-                    iface_util_->deleteBridge(if_name);
-                }
-                br_ifaces_ap_instances_.erase(if_name);
-                // ifname is bridged AP, return here.
-                return;
+    const auto it = br_ifaces_ap_instances_.find(if_name);
+    if (it != br_ifaces_ap_instances_.end()) {
+        const auto iface = findUsingName(ap_ifaces_, if_name);
+        if (iface.get()) {
+            if (iface->usesMlo()) {
+                legacy_hal_.lock()->deleteVirtualInterface(if_name);
+            } else {
+                deleteBridgedApInstances(if_name, it->second, it->second, true);
             }
+            br_ifaces_ap_instances_.erase(it);
+            // ifname is bridged AP, return here.
+            return;
         }
     }
 
