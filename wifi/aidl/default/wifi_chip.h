@@ -268,6 +268,11 @@ class WifiChip : public BnWifiChip {
     bool writeRingbufferFilesInternal();
     std::string getWlanIfaceNameWithType(IfaceType type, unsigned idx);
     void invalidateAndClearBridgedApAll();
+    // Detach bridged_instances from br_name, delete virtual_instances, and delete br_name if created.
+    void deleteBridgedApInstances(const std::string& br_name,
+                                  const std::vector<std::string>& virtual_instances,
+                                  const std::vector<std::string>& bridged_instances,
+                                  bool delete_bridge);
     void deleteApIface(const std::string& if_name);
     bool findUsingNameFromBridgedApInstances(const std::string& name);
     ndk::ScopedAStatus triggerSubsystemRestartInternal();

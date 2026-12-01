@@ -849,6 +849,93 @@ TEST_F(WifiChip_MultiIfaceTest, CreateApStartsWithIdx1) {
     ASSERT_EQ(createIface(IfaceType::STA), "wlan3");
 }
 
+class WifiChip_BridgedApTest : public WifiChipTest {
+  public:
+    void SetUp() override {
+        const std::vector<IWifiChip::ChipConcurrencyCombination> combinations = {
+                {{{{{IfaceConcurrencyType::AP_BRIDGED}, 1}}}}};
+        const std::vector<IWifiChip::ChipMode> modes = {
+                {feature_flags::chip_mode_ids::kV3, combinations}};
+        EXPECT_CALL(*feature_flags_, getChipModes(true)).WillRepeatedly(testing::Return(modes));
+        WifiChipTest::SetUp();
+    }
+};
+
+TEST_F(WifiChip_BridgedApTest, CreateBridgedAp_CreateBridgeFails_CleansUpAndInvalidatesSafely) {
+    findModeAndConfigureForIfaceType(IfaceConcurrencyType::AP_BRIDGED);
+    EXPECT_CALL(*legacy_hal_, createVirtualInterface(testing::_, legacy_hal::WIFI_INTERFACE_TYPE_AP))
+            .Times(2)
+            .WillRepeatedly(Return(legacy_hal::WIFI_SUCCESS));
+    EXPECT_CALL(*iface_util_, createBridge(testing::_)).WillOnce(Return(false));
+    EXPECT_CALL(*iface_util_, removeIfaceFromBridge(testing::_, testing::_)).Times(0);
+    EXPECT_CALL(*iface_util_, deleteBridge(testing::_)).Times(0);
+    EXPECT_CALL(*legacy_hal_, deleteVirtualInterface(testing::_))
+            .Times(2)
+            .WillRepeatedly(Return(legacy_hal::WIFI_SUCCESS));
+
+    std::shared_ptr<IWifiApIface> iface;
+    EXPECT_FALSE(chip_->createBridgedApIface(&iface).isOk());
+    EXPECT_EQ(iface, nullptr);
+
+    std::vector<std::string> ifnames;
+    EXPECT_TRUE(chip_->getApIfaceNames(&ifnames).isOk());
+    EXPECT_TRUE(ifnames.empty());
+
+    chip_->invalidate();
+    EXPECT_FALSE(chip_->isValid());
+}
+
+TEST_F(WifiChip_BridgedApTest, CreateBridgedAp_AddIfaceFails_CleansUpAndInvalidatesSafely) {
+    findModeAndConfigureForIfaceType(IfaceConcurrencyType::AP_BRIDGED);
+    EXPECT_CALL(*legacy_hal_, createVirtualInterface(testing::_, legacy_hal::WIFI_INTERFACE_TYPE_AP))
+            .Times(2)
+            .WillRepeatedly(Return(legacy_hal::WIFI_SUCCESS));
+    EXPECT_CALL(*iface_util_, createBridge(testing::_)).WillOnce(Return(true));
+    EXPECT_CALL(*iface_util_, addIfaceToBridge(testing::_, testing::_))
+            .WillOnce(Return(true))
+            .WillOnce(Return(false));
+    EXPECT_CALL(*iface_util_, removeIfaceFromBridge(testing::_, testing::_))
+            .Times(1)
+            .WillOnce(Return(true));
+    EXPECT_CALL(*legacy_hal_, deleteVirtualInterface(testing::_))
+            .Times(2)
+            .WillRepeatedly(Return(legacy_hal::WIFI_SUCCESS));
+    EXPECT_CALL(*iface_util_, deleteBridge(testing::_)).Times(1).WillOnce(Return(true));
+
+    std::shared_ptr<IWifiApIface> iface;
+    EXPECT_FALSE(chip_->createBridgedApIface(&iface).isOk());
+    EXPECT_EQ(iface, nullptr);
+
+    chip_->invalidate();
+    EXPECT_FALSE(chip_->isValid());
+}
+
+TEST_F(WifiChip_BridgedApTest, CreateBridgedAp_Success_InvalidateCleansUpBridge) {
+    findModeAndConfigureForIfaceType(IfaceConcurrencyType::AP_BRIDGED);
+    EXPECT_CALL(*legacy_hal_, createVirtualInterface(testing::_, legacy_hal::WIFI_INTERFACE_TYPE_AP))
+            .Times(2)
+            .WillRepeatedly(Return(legacy_hal::WIFI_SUCCESS));
+    EXPECT_CALL(*iface_util_, createBridge(testing::_)).WillOnce(Return(true));
+    EXPECT_CALL(*iface_util_, addIfaceToBridge(testing::_, testing::_))
+            .Times(2)
+            .WillRepeatedly(Return(true));
+
+    std::shared_ptr<IWifiApIface> iface;
+    ASSERT_TRUE(chip_->createBridgedApIface(&iface).isOk());
+    ASSERT_NE(iface, nullptr);
+
+    EXPECT_CALL(*iface_util_, removeIfaceFromBridge(testing::_, testing::_))
+            .Times(2)
+            .WillRepeatedly(Return(true));
+    EXPECT_CALL(*legacy_hal_, deleteVirtualInterface(testing::_))
+            .Times(2)
+            .WillRepeatedly(Return(legacy_hal::WIFI_SUCCESS));
+    EXPECT_CALL(*iface_util_, deleteBridge(testing::_)).Times(1).WillOnce(Return(true));
+
+    chip_->invalidate();
+    EXPECT_FALSE(chip_->isValid());
+}
+
 }  // namespace wifi
 }  // namespace hardware
 }  // namespace android
